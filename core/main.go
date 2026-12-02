@@ -173,7 +173,7 @@ func newPlatformService() *platform.Service {
 		LicenseServerToken: os.Getenv("LICENSE_PROJECT_TOKEN"),
 		HeartbeatInterval:  time.Duration(envInt("LICENSE_HEARTBEAT_HOURS", 6)) * time.Hour,
 		AppKey:             os.Getenv("APP_KEY"),
-		FingerprintMode:    envOr("CORE_FINGERPRINT_MODE", "v1"),
+		FingerprintMode:    envOr("CORE_FINGERPRINT_MODE", "v3"),
 		InstallID:          os.Getenv("CORE_INSTALL_ID"),
 	}
 

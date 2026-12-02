@@ -240,10 +240,12 @@ services:
       # is where the vendor key lives — it travels with the bundle).
     env_file:
       - ./backend/.env.production
-    # The license fingerprint is derived from ClusterID, APP_KEY, InstallID and
-    # the hostname. Docker would otherwise give the container a fresh hostname
-    # (its own id) on every recreate, so the fingerprint — and therefore the
-    # license binding — changed on each `up -d`. Pin it.
+    # Since CORE_FINGERPRINT_MODE=v3 (the default) the fingerprint derives from
+    # the installation id persisted in the state volume, so recreating the
+    # container no longer changes it. The hostname is still pinned (and
+    # CORE_INSTALL_ID may be set) because licenses issued under the older host
+    # based scheme stay valid and must keep the identity the licence server
+    # knows.
     hostname: tasksbase-core
     environment:
       - CORE_STATE_DIR=/var/lib/core

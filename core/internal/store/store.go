@@ -23,6 +23,11 @@ type Meta struct {
 	Revoked     []string `json:"revoked,omitempty"`
 	InstalledAt string   `json:"installed_at,omitempty"`
 	ActiveUsers int      `json:"active_users,omitempty"`
+	// InstallID is generated once and lives with the installation (state volume
+	// or database). The license fingerprint is derived from it, so recreating a
+	// container, renaming the host or moving the volume no longer invalidates an
+	// already issued license.
+	InstallID string `json:"install_id,omitempty"`
 }
 
 // Module is a module declared by the PHP manifest sync.

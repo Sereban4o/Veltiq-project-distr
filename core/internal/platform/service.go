@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,11 +44,16 @@ type Config struct {
 	LicenseServerToken string
 	HeartbeatInterval  time.Duration
 	AppKey             string
-	// FingerprintMode selects the fingerprint inputs: "v1" (legacy, default)
-	// or "v2" (adds machine/board id + MACs; requires re-binding).
+	// FingerprintMode selects the fingerprint inputs. "v3" (default) derives it
+	// from the installation id stored with the state — stable across container
+	// recreation, hostname changes and volume moves. "v2" mixes in hardware
+	// identifiers (anti-copy, but a hardware change needs a reissue). "v1" keeps
+	// the historical host based value for installations that must reproduce it.
+	// Licenses bound to any of these values are always accepted.
 	FingerprintMode string
-	// InstallID is an optional operator-provided UUID persisted on the host; the
-	// strongest binding factor when set.
+	// InstallID overrides the generated installation id (CORE_INSTALL_ID): set it
+	// to restore an existing installation — new volume, migrated server — without
+	// asking for a new license.
 	InstallID string
 	// DatabaseRetryFor bounds how long New waits for a configured database to
 	// accept connections (Docker start order is not guaranteed after a reboot).
@@ -63,10 +69,16 @@ type Service struct {
 	// mirror keeps a copy of the state (including the license) in the state
 	// directory while Postgres is the primary store, so a manual fallback to the
 	// file store never starts without a license.
-	mirror      store.Store
-	vendorKey   ed25519.PublicKey
-	ticketKey   ed25519.PrivateKey
-	fingerprint string
+	mirror    store.Store
+	vendorKey ed25519.PublicKey
+	ticketKey ed25519.PrivateKey
+	// installID identifies the installation across container recreations and is
+	// what new licenses are bound to.
+	installID string
+	// fingerprints are the accepted license anchors, most preferred first:
+	// the stable installation one, then the legacy host based values.
+	fingerprints []string
+	fingerprint  string
 
 	mu     sync.RWMutex
 	state  store.State
@@ -118,18 +130,30 @@ func New(ctx context.Context, cfg Config) (*Service, error) {
 		state.Meta.InstalledAt = time.Now().UTC().Format(time.RFC3339)
 	}
 
+	// The installation id is the license anchor: it is created once and then
+	// lives with the state, so container recreation or a hostname change cannot
+	// invalidate an issued license.
+	installID, freshInstallID := resolveInstallID(&state, cfg.InstallID)
+	if freshInstallID {
+		log.Printf("core: installation id %s created", installID)
+	}
+
 	_, ticketKey, err := entitlement.LoadOrCreateKeypair(cfg.StateDir)
 	if err != nil {
 		return nil, fmt.Errorf("ticket keypair: %w", err)
 	}
 
+	fingerprints := fingerprintCandidates(cfg, installID)
+
 	service := &Service{
-		cfg:         cfg,
-		store:       stateStore,
-		mirror:      mirror,
-		ticketKey:   ticketKey,
-		fingerprint: fingerprint(cfg),
-		state:       state,
+		cfg:          cfg,
+		store:        stateStore,
+		mirror:       mirror,
+		ticketKey:    ticketKey,
+		installID:    installID,
+		fingerprints: fingerprints,
+		fingerprint:  fingerprints[0],
+		state:        state,
 	}
 
 	if key, err := parsePublicKey(cfg.PublicKeyBase64); err != nil {
@@ -213,16 +237,114 @@ func fingerprint(cfg Config) string {
 	// v2 adds hardware identifiers so a copied install on different hardware
 	// (or a different VM) yields a different fingerprint.
 	if cfg.FingerprintMode == "v2" {
-		for _, path := range []string{"/sys/class/dmi/id/product_uuid", "/sys/class/dmi/id/board_serial"} {
-			if id, err := os.ReadFile(path); err == nil {
-				inputs = append(inputs, string(id))
-			}
-		}
-
-		inputs = append(inputs, macAddresses()...)
+		inputs = append(inputs, hardwareIdentifiers()...)
 	}
 
 	return license.Fingerprint(inputs...)
+}
+
+// hardwareIdentifiers collects host identifiers used by the strict "v2" mode.
+// They survive a container restart but not a move to other hardware, which is
+// the point: v2 is opt-in for installations that want that binding.
+func hardwareIdentifiers() []string {
+	ids := make([]string, 0, 4)
+
+	for _, path := range []string{"/sys/class/dmi/id/product_uuid", "/sys/class/dmi/id/board_serial"} {
+		if id, err := os.ReadFile(path); err == nil {
+			ids = append(ids, string(id))
+		}
+	}
+
+	return append(ids, macAddresses()...)
+}
+
+// installationFingerprint is the stable identity of an installation: it derives
+// from the id generated once and stored with the state, so recreating a
+// container, renaming the host or moving the state volume keeps the license
+// valid. "v2" additionally mixes in hardware identifiers.
+func installationFingerprint(installID string, withHardware bool) string {
+	inputs := []string{installID}
+
+	if withHardware {
+		inputs = append(inputs, hardwareIdentifiers()...)
+	}
+
+	return license.Fingerprint(inputs...)
+}
+
+// fingerprintCandidates lists every fingerprint a license may be bound to, the
+// preferred one first. Licenses issued before the installation id existed bind
+// to the legacy (host based) value, and they must keep working: an upgrade must
+// never take a customer's product down.
+func fingerprintCandidates(cfg Config, installID string) []string {
+	legacyV2 := cfg
+	legacyV2.FingerprintMode = "v2"
+
+	stable := installationFingerprint(installID, cfg.FingerprintMode == "v2")
+	legacy := []string{fingerprint(cfg), fingerprint(legacyV2)}
+
+	preferred := stable
+	if cfg.FingerprintMode == "v1" {
+		// Explicitly requested: keep the historical behaviour for this install.
+		preferred = legacy[0]
+	}
+
+	ordered := []string{preferred, stable, legacy[0], legacy[1]}
+	candidates := make([]string, 0, len(ordered))
+
+	for _, candidate := range ordered {
+		if candidate == "" {
+			continue
+		}
+
+		seen := false
+		for _, existing := range candidates {
+			if existing == candidate {
+				seen = true
+
+				break
+			}
+		}
+
+		if !seen {
+			candidates = append(candidates, candidate)
+		}
+	}
+
+	return candidates
+}
+
+// resolveInstallID returns the installation identity. CORE_INSTALL_ID wins, so
+// an operator can restore an installation (new volume, migrated server) without
+// asking for a new license; otherwise the id is generated once and persisted.
+func resolveInstallID(state *store.State, override string) (string, bool) {
+	if id := strings.TrimSpace(override); id != "" {
+		if state.Meta.InstallID != id {
+			state.Meta.InstallID = id
+
+			return id, true
+		}
+
+		return id, false
+	}
+
+	if id := strings.TrimSpace(state.Meta.InstallID); id != "" {
+		return id, false
+	}
+
+	buf := make([]byte, 16)
+	id := ""
+
+	if _, err := rand.Read(buf); err == nil {
+		id = hex.EncodeToString(buf)
+	} else {
+		// Never block booting on the random source.
+		id = "t" + strconv.FormatInt(time.Now().UTC().UnixNano(), 36)
+	}
+
+	state.Meta.InstallID = id
+
+	return id, true
 }
 
 // macAddresses returns sorted MACs of non-loopback interfaces (v2 mode only).
@@ -502,7 +624,7 @@ func (s *Service) reloadStatusLocked(now time.Time) {
 		revoked[id] = true
 	}
 
-	s.status = license.Evaluate(lic, now, revoked, s.fingerprint, s.cfg.AllowGrandfather)
+	s.status = s.evaluate(lic, now, revoked)
 
 	if s.state.Meta.ClockTamper && s.status.State == license.StateValid {
 		// Do not flatter a tampered clock: degrade to grace instead of valid.
@@ -520,6 +642,40 @@ func (s *Service) driftDays() int {
 	}
 
 	return lic.MaxDriftDays
+}
+
+// evaluate resolves the license against every accepted fingerprint and keeps the
+// one the license is actually bound to, so an installation licensed before the
+// stable fingerprint existed still reports the identity the licence server
+// knows. Checked most preferred first; a license that matches nothing reports
+// the primary (installation) fingerprint.
+func (s *Service) evaluate(lic *license.License, now time.Time, revoked map[string]bool) license.Status {
+	primary := license.Evaluate(lic, now, revoked, s.fingerprints[0], s.cfg.AllowGrandfather)
+
+	if lic == nil || primary.State != license.StateInvalid {
+		s.fingerprint = s.fingerprints[0]
+
+		return primary
+	}
+
+	for _, candidate := range s.fingerprints[1:] {
+		status := license.Evaluate(lic, now, revoked, candidate, s.cfg.AllowGrandfather)
+		if status.State == license.StateInvalid {
+			continue
+		}
+
+		s.fingerprint = candidate
+		log.Printf(
+			"core: license %s is bound to the legacy fingerprint %s; this installation reports %s — reissue the license for it, otherwise a host or container change will invalidate it",
+			lic.Lic, candidate, s.fingerprints[0],
+		)
+
+		return status
+	}
+
+	s.fingerprint = s.fingerprints[0]
+
+	return primary
 }
 
 // currentLicense must be called with the lock held (or before sharing).
