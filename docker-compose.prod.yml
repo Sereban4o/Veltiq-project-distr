@@ -25,6 +25,9 @@ services:
       - ./backend/.env.production
     environment:
       - APP_RELEASE=${APP_RELEASE:-}
+      # The wizard's database step is pointless in Docker: compose injects DB_*
+      # from env_file and Dotenv never overrides them (config/install.php).
+      - INSTALL_DB_FROM_ENV=true
     volumes:
       - storage_data:/var/www/html/storage
       - ./updates:/var/www/updates
@@ -232,12 +235,9 @@ services:
     build:
       context: ./core
       dockerfile: Dockerfile
-      args:
-        # Vendor public key pinned into the binary at build time. Compose reads it
-        # from the shell or the project `.env`; pass it explicitly when building:
-        #   LICENSE_PUBLIC_KEY_B64=<base64> docker compose -f docker-compose.prod.yml build core
-        # An empty value produces a development build that falls back to the env.
-        LICENSE_PUBLIC_KEY_B64: ${LICENSE_PUBLIC_KEY_B64:-}
+      # No build args here on purpose: `${LICENSE_PUBLIC_KEY_B64:-}` would pass an
+      # empty value and override the ARG default baked into the Dockerfile (which
+      # is where the vendor key lives — it travels with the bundle).
     env_file:
       - ./backend/.env.production
     # The license fingerprint is derived from ClusterID, APP_KEY, InstallID and

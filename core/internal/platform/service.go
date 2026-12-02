@@ -49,12 +49,21 @@ type Config struct {
 	// InstallID is an optional operator-provided UUID persisted on the host; the
 	// strongest binding factor when set.
 	InstallID string
+	// DatabaseRetryFor bounds how long New waits for a configured database to
+	// accept connections (Docker start order is not guaranteed after a reboot).
+	DatabaseRetryFor time.Duration
+	// DatabaseRetryInterval is the pause between those attempts.
+	DatabaseRetryInterval time.Duration
 }
 
 // Service holds the current decision state.
 type Service struct {
-	cfg         Config
-	store       store.Store
+	cfg   Config
+	store store.Store
+	// mirror keeps a copy of the state (including the license) in the state
+	// directory while Postgres is the primary store, so a manual fallback to the
+	// file store never starts without a license.
+	mirror      store.Store
 	vendorKey   ed25519.PublicKey
 	ticketKey   ed25519.PrivateKey
 	fingerprint string
@@ -74,9 +83,29 @@ func New(ctx context.Context, cfg Config) (*Service, error) {
 		cfg.HeartbeatInterval = 6 * time.Hour
 	}
 
+	if cfg.DatabaseRetryFor <= 0 {
+		cfg.DatabaseRetryFor = 60 * time.Second
+	}
+
+	if cfg.DatabaseRetryInterval <= 0 {
+		cfg.DatabaseRetryInterval = 2 * time.Second
+	}
+
 	stateStore, err := openStore(ctx, cfg)
 	if err != nil {
 		return nil, err
+	}
+
+	// Postgres owns the state, but a copy lands in the volume as well: if an
+	// operator ever has to fall back to the file store, the license is still
+	// there instead of starting empty.
+	var mirror store.Store
+	if cfg.DatabaseURL != "" {
+		if fileStore, ferr := store.NewFileStore(cfg.StateDir); ferr == nil {
+			mirror = fileStore
+		} else {
+			log.Printf("core: state mirror unavailable: %v", ferr)
+		}
 	}
 
 	state, err := stateStore.Load()
@@ -97,6 +126,7 @@ func New(ctx context.Context, cfg Config) (*Service, error) {
 	service := &Service{
 		cfg:         cfg,
 		store:       stateStore,
+		mirror:      mirror,
 		ticketKey:   ticketKey,
 		fingerprint: fingerprint(cfg),
 		state:       state,
@@ -120,17 +150,49 @@ func New(ctx context.Context, cfg Config) (*Service, error) {
 	return service, nil
 }
 
+// openStore opens persistence. A configured database is authoritative: the core
+// waits for it briefly and then reports an error instead of degrading to an
+// empty file state, because that fallback silently loses the license (a boot
+// race with Postgres was enough to block a licensed product). Falling back to
+// the file store is only for installations without a database at all.
 func openStore(ctx context.Context, cfg Config) (store.Store, error) {
-	if cfg.DatabaseURL != "" {
+	if cfg.DatabaseURL == "" {
+		return store.NewFileStore(cfg.StateDir)
+	}
+
+	deadline := time.Now().Add(cfg.DatabaseRetryFor)
+	attempt := 0
+	var lastErr error
+
+	for {
+		attempt++
+
 		pg, err := store.NewPostgresStore(ctx, cfg.DatabaseURL)
 		if err == nil {
+			if attempt > 1 {
+				log.Printf("core: postgres is up after %d attempt(s)", attempt)
+			}
+
 			return pg, nil
 		}
 
-		log.Printf("core: postgres unavailable (%v), falling back to file state in %s", err, cfg.StateDir)
+		lastErr = err
+
+		if time.Now().After(deadline) {
+			break
+		}
+
+		if attempt == 1 {
+			log.Printf("core: postgres is not ready yet (%v); retrying for up to %s", err, cfg.DatabaseRetryFor)
+		}
+
+		time.Sleep(cfg.DatabaseRetryInterval)
 	}
 
-	return store.NewFileStore(cfg.StateDir)
+	return nil, fmt.Errorf(
+		"postgres is configured but unreachable (%w); refusing to fall back to an empty file state, the container will be restarted",
+		lastErr,
+	)
 }
 
 func fingerprint(cfg Config) string {
@@ -485,7 +547,16 @@ func (s *Service) persist() error {
 
 	snapshot.Extensions = copyExtensions(snapshot.Extensions)
 
-	return s.store.Save(snapshot)
+	err := s.store.Save(snapshot)
+
+	// The mirror is best effort: a failure there must not break the primary store.
+	if s.mirror != nil {
+		if mirrorErr := s.mirror.Save(snapshot); mirrorErr != nil {
+			log.Printf("core: state mirror save: %v", mirrorErr)
+		}
+	}
+
+	return err
 }
 
 func (s *Service) appendAudit(action, detail string) {

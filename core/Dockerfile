@@ -12,8 +12,10 @@ COPY internal ./internal
 
 # Vendor Ed25519 public key, pinned into the binary so the trust root is not an
 # environment variable an operator could replace. Public data: it is safe to keep
-# in the image history. Leave empty only for development builds.
-ARG LICENSE_PUBLIC_KEY_B64=""
+# in the image history. This default is the key of the vendor's own project; the
+# distribution build overrides it per customer project
+# (package_distribution.ps1 -LicensePublicKey <key>).
+ARG LICENSE_PUBLIC_KEY_B64="e4hlPPk9fZiwwtw97wq/Y/If9ABd2yk5A7shE/Al+YI="
 
 # Static build, no cgo: the result runs on a source-less base image.
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \

@@ -2,7 +2,20 @@
 
 @section('content')
     <h1>База данных</h1>
-    <p class="hint" style="margin-bottom: 1.25rem;">
+
+    @if(!empty($managedByEnvironment))
+        <div class="card">
+            <p style="margin:0 0 .5rem;"><b>Docker-установка: параметры БД заданы окружением контейнера.</b></p>
+            <p class="hint" style="margin:0;">
+                Значения ниже взяты из <code>backend/.env.production</code> (<code>env_file</code>).
+                Если их изменить здесь, инсталлятор запишет новые в <code>storage/app/install.env</code> —
+                этот файл читается раньше конфигурации и приоритетнее окружения контейнера.
+                Текущее подключение: <code>{{ $current['host'] }}:{{ $current['port'] }}/{{ $current['database'] }}</code>.
+            </p>
+        </div>
+    @endif
+
+    <p class="hint" style="margin: 1.25rem 0;">
         Выберите сервер баз данных и укажите реквизиты. Если базы ещё нет, включите создание —
         инсталлятор создаст её сам (нужны права на создание).
     </p>

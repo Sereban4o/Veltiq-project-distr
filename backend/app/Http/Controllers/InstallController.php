@@ -2,16 +2,14 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\Role;
-use App\Models\User;
 use App\Services\Installer\DatabaseProbe;
+use App\Services\Installer\EnvOverrides;
 use App\Services\Installer\EnvWriter;
 use App\Services\Installer\InstallationState;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
-use Illuminate\Support\Facades\Hash;
 use Illuminate\View\View;
 use Throwable;
 
@@ -48,14 +46,22 @@ class InstallController extends Controller
             return redirect('/');
         }
 
+        // Effective values: install-time overrides win over the container env.
+        $overrides = EnvOverrides::parse();
+        $effective = static fn (string $key, string $default = ''): string => (string) ($overrides[$key] ?? env($key, $default));
+
         return view('install.database', [
             'drivers' => $this->probe->supportedDrivers(),
+            // In a Docker install compose injects DB_* through env_file, and
+            // Dotenv never overrides real environment variables — the wizard
+            // therefore writes storage/app/install.env, which wins instead.
+            'managedByEnvironment' => $this->databaseManagedByEnvironment(),
             'current' => [
                 'driver' => (string) config('database.default', 'pgsql'),
-                'host' => (string) $this->env->read('DB_HOST', '127.0.0.1'),
-                'port' => (string) $this->env->read('DB_PORT', ''),
-                'database' => (string) $this->env->read('DB_DATABASE', ''),
-                'username' => (string) $this->env->read('DB_USERNAME', ''),
+                'host' => (string) ($this->env->read('DB_HOST') ?? $effective('DB_HOST', '127.0.0.1')),
+                'port' => (string) ($this->env->read('DB_PORT') ?? $effective('DB_PORT')),
+                'database' => (string) ($this->env->read('DB_DATABASE') ?? $effective('DB_DATABASE')),
+                'username' => (string) ($this->env->read('DB_USERNAME') ?? $effective('DB_USERNAME')),
             ],
         ]);
     }
@@ -98,7 +104,7 @@ class InstallController extends Controller
 
         $appUrl = $data['app_url'] ?? $request->getSchemeAndHttpHost();
 
-        $this->env->write([
+        $values = [
             'APP_ENV' => 'production',
             'APP_DEBUG' => 'false',
             'APP_KEY' => $this->ensureAppKey(),
@@ -113,7 +119,20 @@ class InstallController extends Controller
             'SESSION_DRIVER' => 'file',
             'CACHE_STORE' => 'file',
             'QUEUE_CONNECTION' => 'sync',
-        ]);
+        ];
+
+        try {
+            if ($this->databaseManagedByEnvironment()) {
+                // Docker: env_file already owns the environment, so the wizard's
+                // values go to install.env, which is applied before the config is
+                // loaded and therefore wins (see EnvOverrides).
+                EnvOverrides::write($values);
+            } else {
+                $this->env->write($values);
+            }
+        } catch (Throwable $e) {
+            return back()->withErrors(['database' => $e->getMessage()])->withInput();
+        }
 
         // The next request (admin step → migrations) must boot from the fresh
         // values, so a previously cached configuration has to go.
@@ -128,7 +147,9 @@ class InstallController extends Controller
             return redirect('/');
         }
 
-        if ($this->env->read('DB_CONNECTION') === null && $this->env->read('DB_DATABASE') === null) {
+        // The wizard writes the connection into `.env` (bare metal) or into the
+        // install-time overrides (Docker); both make the admin step reachable.
+        if (! $this->databaseConfigured()) {
             return redirect()->route('install.database')->withErrors([
                 'database' => 'сначала укажите параметры базы данных',
             ]);
@@ -150,28 +171,18 @@ class InstallController extends Controller
         ]);
 
         try {
-            Artisan::call('migrate', ['--force' => true]);
-            Artisan::call('db:seed', ['--class' => 'Database\\Seeders\\DatabaseSeeder', '--force' => true]);
+            // One code path with the CLI installer: app:setup owns migrations,
+            // seeders, the administrator account, the demo board and the lock.
+            $status = Artisan::call('app:setup', [
+                '--admin-email' => $data['email'],
+                '--admin-name' => $data['name'],
+                '--admin-password' => $data['password'],
+                '--force' => true,
+            ]);
 
-            $adminRole = Role::query()->where('name', 'admin')->first();
-
-            User::query()->updateOrCreate(
-                ['email' => $data['email']],
-                [
-                    'first_name' => $data['name'],
-                    'last_name' => '',
-                    'password' => Hash::make($data['password']),
-                    'status' => 'active',
-                    'role_id' => $adminRole?->id,
-                    'email_verified_at' => now(),
-                ],
-            );
-
-            // The starter Kanban board must belong to the administrator, so it is
-            // seeded after the account exists (BoardSeeder waits for an admin).
-            Artisan::call('db:seed', ['--class' => 'Database\\Seeders\\BoardSeeder', '--force' => true]);
-
-            $this->state->lock();
+            if ($status !== 0) {
+                throw new \RuntimeException(trim(Artisan::output()) ?: 'app:setup завершился с ошибкой');
+            }
         } catch (Throwable $e) {
             return back()->withErrors([
                 'install' => 'Установка не завершена: ' . $e->getMessage(),
@@ -209,6 +220,26 @@ class InstallController extends Controller
             ['label' => 'bootstrap/cache/ записываемый', 'ok' => is_writable(base_path('bootstrap/cache')), 'hint' => 'кэш конфигурации'],
             ['label' => '.env записываемый', 'ok' => $envWritable, 'hint' => 'инсталлятор сохраняет настройки'],
         ];
+    }
+
+    /**
+     * True when the connection comes from the container environment (compose
+     * `env_file`) rather than from the `.env` the wizard writes. Set by compose;
+     * see config/install.php and docs/16-install-automation.md (stage 5).
+     */
+    private function databaseManagedByEnvironment(): bool
+    {
+        return (bool) config('install.database_from_env', false);
+    }
+
+    /** A connection is configured when `.env`, the overrides or the container own it. */
+    private function databaseConfigured(): bool
+    {
+        if ($this->databaseManagedByEnvironment() || EnvOverrides::exists()) {
+            return true;
+        }
+
+        return $this->env->read('DB_CONNECTION') !== null || $this->env->read('DB_DATABASE') !== null;
     }
 
     private function ensureAppKey(): string

@@ -29,4 +29,21 @@ return [
 
     'force' => (bool) env('INSTALL_FORCE', false),
 
+    /*
+    |--------------------------------------------------------------------------
+    | Database credentials from the environment
+    |--------------------------------------------------------------------------
+    |
+    | In the Docker stack the connection is injected by compose from
+    | `backend/.env.production` through `env_file`. Dotenv never overrides
+    | existing environment variables, so writing DB_* into `.env` from the
+    | wizard would change nothing: the step is skipped and `/install` jumps
+    | straight to the administrator (docs/16-install-automation.md, stage 5).
+    |
+    | Compose sets this to true; a bare-metal install leaves it off and keeps
+    | the database form.
+    */
+
+    'database_from_env' => (bool) env('INSTALL_DB_FROM_ENV', false),
+
 ];

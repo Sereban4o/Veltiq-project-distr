@@ -4,7 +4,8 @@ use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 
-return Application::configure(basePath: dirname(__DIR__))
+return tap(
+    Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
         web: __DIR__ . '/../routes/web.php',
         api: __DIR__ . '/../routes/api.php',
@@ -61,4 +62,11 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withExceptions(function (Exceptions $exceptions) {
         // Avoid reporting the same exception twice (e.g. log-and-rethrow).
         $exceptions->dontReportDuplicates();
-    })->create(App\Exceptions\Handler::class);
+    })->create(App\Exceptions\Handler::class),
+    // Installer-owned values (storage/app/install.env) must be visible before the
+    // configuration is loaded: in Docker they have to win over env_file, while on
+    // bare metal `.env` stays authoritative (see EnvOverrides).
+    static function (Application $app): void {
+        App\Services\Installer\EnvOverrides::apply($app->storagePath());
+    },
+);
