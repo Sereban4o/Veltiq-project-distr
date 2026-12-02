@@ -2,18 +2,18 @@
 
 namespace App\Extensions\Mail\Http\Controllers;
 
-use App\Http\Controllers\Controller;
-use App\Models\MailAccount;
-use App\Models\MailAccountShare;
-use App\Models\MailAttachment;
-use App\Models\MailFolder;
-use App\Models\MailMessage;
 use App\Extensions\Mail\Jobs\SendScheduledMail;
 use App\Extensions\Mail\Services\MailAccountService;
 use App\Extensions\Mail\Services\MailAttachmentService;
 use App\Extensions\Mail\Services\MailRemoteDeleter;
 use App\Extensions\Mail\Services\MailTrashService;
 use App\Extensions\Mail\Services\SmtpSender;
+use App\Http\Controllers\Controller;
+use App\Models\MailAccount;
+use App\Models\MailAccountShare;
+use App\Models\MailAttachment;
+use App\Models\MailFolder;
+use App\Models\MailMessage;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -38,7 +38,9 @@ class MailMessageController extends Controller
 
     public function index(Request $request): JsonResponse
     {
-        $perPage = min(max((int) $request->input('per_page', 30), 1), 100);
+        // Up to 500 rows per request; the SPA walks pages with a "load more"
+        // button, so every stored message stays reachable.
+        $perPage = min(max((int) $request->input('per_page', 50), 1), 500);
 
         $query = MailMessage::accessibleBy(Auth::id())
             ->with('attachments:id,mail_message_id,filename,mime_type,size');

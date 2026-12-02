@@ -95,6 +95,17 @@ class Pop3Client
     }
 
     /**
+     * Headers of a message (plus the first `$lines` body lines), without
+     * downloading the whole message. Used to detect already stored mail cheaply.
+     *
+     * @return array<int, string>
+     */
+    public function top(int $index, int $lines = 0): array
+    {
+        return $this->sendMulti('TOP ' . $index . ' ' . $lines);
+    }
+
+    /**
      * Mark a message for deletion. POP3 commits deletions on QUIT.
      */
     public function deleteMessage(int $index): void

@@ -2,14 +2,14 @@
 
 namespace App\Extensions\Mail\Http\Controllers;
 
-use App\Http\Controllers\Controller;
-use App\Models\MailAccount;
-use App\Models\MailAccountShare;
-use App\Models\User;
 use App\Extensions\Mail\Services\ImapClient;
 use App\Extensions\Mail\Services\MailAccountService;
 use App\Extensions\Mail\Services\MailSyncService;
 use App\Extensions\Mail\Services\Pop3Client;
+use App\Http\Controllers\Controller;
+use App\Models\MailAccount;
+use App\Models\MailAccountShare;
+use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -206,7 +206,7 @@ class MailAccountController extends Controller
         }
     }
 
-    public function sync(MailSyncService $sync): JsonResponse
+    public function sync(Request $request, MailSyncService $sync): JsonResponse
     {
         $account = $this->accounts->forUser(Auth::user());
         if ($account === null) {
@@ -214,9 +214,14 @@ class MailAccountController extends Controller
         }
 
         try {
-            $stored = $sync->sync($account);
+            $full = $request->boolean('full');
+            $result = $sync->sync($account, $full);
 
-            return response()->json(['stored' => $stored, 'synced_at' => $account->last_synced_at]);
+            return response()->json([
+                'stored' => $result['stored'],
+                'removed' => $result['removed'],
+                'synced_at' => $account->last_synced_at,
+            ]);
         } catch (Throwable $e) {
             $account->forceFill(['last_sync_error' => $e->getMessage()])->save();
 

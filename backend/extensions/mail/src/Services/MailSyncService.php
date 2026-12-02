@@ -9,6 +9,7 @@ use App\Models\MailMessage;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Throwable;
 
 /**
  * Pulls incoming messages from the user's IMAP/POP server and stores them in
@@ -16,7 +17,15 @@ use Illuminate\Support\Str;
  */
 class MailSyncService
 {
-    private const MAX_MESSAGES = 50;
+    /**
+     * How many new messages one run imports at most. A sync keeps walking the
+     * server list from newest to oldest until nothing new is left; the cap only
+     * keeps a single HTTP request (the "sync" button) or a cron tick bounded.
+     */
+    private const DEFAULT_IMPORT_LIMIT = 200;
+
+    /** `--full` (and the manual button) walks the whole server mailbox. */
+    private const FULL_IMPORT_LIMIT = 20000;
 
     public function __construct(
         private MimeParser $parser,
@@ -26,97 +35,225 @@ class MailSyncService
     }
 
     /**
-     * @return int number of newly stored messages
+     * @return array{stored:int, removed:int} stored = newly imported messages,
+     *                                            removed = messages that disappeared on the server
      */
-    public function sync(MailAccount $account): int
+    public function sync(MailAccount $account, bool $full = false): array
     {
+        $limit = $full ? self::FULL_IMPORT_LIMIT : self::DEFAULT_IMPORT_LIMIT;
+
         $items = $account->incoming_protocol === MailAccount::PROTOCOL_POP
-            ? $this->fetchFromPop($account)
-            : $this->fetchFromImap($account);
+            ? $this->fetchFromPop($account, $limit)
+            : $this->fetchFromImap($account, $limit);
 
         $stored = 0;
-        foreach ($items as $item) {
+        foreach ($items['messages'] as $item) {
             if ($this->storeRaw($account, $item['raw'], $item['remote_uid'] ?? null)) {
                 $stored++;
             }
         }
+
+        // Messages deleted on the server must not linger in the local inbox. A
+        // POP3 mailbox has no stable message list (numbers are session-scoped),
+        // so it reports `null` and never prunes.
+        $removed = $items['remote_uids'] !== null
+            ? $this->pruneMissing($account, $items['remote_uids'])
+            : 0;
 
         $account->forceFill([
             'last_synced_at' => now(),
             'last_sync_error' => null,
         ])->save();
 
-        return $stored;
+        return ['stored' => $stored, 'removed' => $removed];
     }
 
     /**
-     * @return array<int, array{remote_uid: ?string, raw: string}>
+     * Moves inbox messages whose remote identifier is gone into the local trash:
+     * the letter is out of the inbox but recoverable, and the trash still knows
+     * the remote uid in case it is restored on the server.
+     *
+     * @param  list<string>  $remoteUids  identifiers currently present on the server
      */
-    private function fetchFromImap(MailAccount $account): array
+    public function pruneMissing(MailAccount $account, array $remoteUids, ?int $userId = null): int
     {
-        $client = new ImapClient(
+        $present = array_flip(array_map('strval', $remoteUids));
+
+        $query = MailMessage::query()
+            ->where('mail_account_id', $account->id)
+            ->where('folder', MailMessage::FOLDER_INBOX)
+            ->whereNotNull('remote_uid')
+            ->where('remote_uid', '!=', '');
+
+        if ($userId !== null) {
+            $query->where('user_id', $userId);
+        }
+
+        $candidates = $query->get(['id', 'remote_uid']);
+        $stale = [];
+
+        foreach ($candidates as $candidate) {
+            if (! isset($present[(string) $candidate->remote_uid])) {
+                $stale[] = (int) $candidate->id;
+            }
+        }
+
+        if ($stale === []) {
+            return 0;
+        }
+
+        // Chunked update: a large mailbox must not overflow the parameter list.
+        // `mail_folder_id` is cleared, otherwise the message would stay filed in
+        // a custom folder and never show up in the trash listing.
+        foreach (array_chunk($stale, 500) as $chunk) {
+            MailMessage::whereIn('id', $chunk)->update([
+                'folder' => MailMessage::FOLDER_TRASH,
+                'mail_folder_id' => null,
+                'updated_at' => now(),
+            ]);
+        }
+
+        return count($stale);
+    }
+
+    /**
+     * Walk the INBOX from newest to oldest, importing at most `$limit` messages
+     * that are not stored yet. The returned `remote_uids` is the complete server
+     * list, so deletions propagate even on an incremental run.
+     *
+     * @return array{messages: array<int, array{remote_uid: ?string, raw: string}>, remote_uids: ?array<int, string>}
+     */
+    private function fetchFromImap(MailAccount $account, int $limit): array
+    {
+        $client = $this->imapClient($account);
+
+        try {
+            $client->connect();
+            $client->selectInbox();
+
+            $uids = array_values(array_map('strval', $client->searchAll()));
+            // Identifiers stored in any folder: a message parked in the local
+            // trash must not be downloaded again.
+            $known = $this->knownUids($account, 'remote_uid');
+
+            $messages = [];
+            foreach (array_reverse($uids) as $uid) {
+                if (count($messages) >= $limit) {
+                    break;
+                }
+
+                if (isset($known[$uid])) {
+                    continue;
+                }
+
+                $raw = $client->fetchRaw($uid);
+                if ($raw !== null) {
+                    $messages[] = ['remote_uid' => $uid, 'raw' => $raw];
+                }
+            }
+
+            return ['messages' => $messages, 'remote_uids' => $uids];
+        } finally {
+            $client->close();
+        }
+    }
+
+    /**
+     * @return array{messages: array<int, array{remote_uid: ?string, raw: string}>, remote_uids: null}
+     */
+    private function fetchFromPop(MailAccount $account, int $limit): array
+    {
+        $client = $this->popClient($account);
+
+        try {
+            $client->connect();
+
+            $list = array_slice($client->list(), -$limit);
+            $known = $this->knownUids($account);
+            $headers = $known !== [];
+
+            $messages = [];
+            foreach ($list as $item) {
+                if ($headers) {
+                    try {
+                        $messageId = $this->headerMessageId(implode("\n", $client->top($item['index'])));
+                        if ($messageId !== null && isset($known[$messageId])) {
+                            continue;
+                        }
+                    } catch (Throwable) {
+                        // Server without TOP support: fall back to full downloads.
+                        $headers = false;
+                    }
+                }
+
+                // POP3 message numbers are session-scoped, so they are not
+                // stored; de-duplication relies on the RFC Message-ID.
+                $messages[] = ['remote_uid' => null, 'raw' => $client->retrieve($item['index'])];
+            }
+
+            return ['messages' => $messages, 'remote_uids' => null];
+        } finally {
+            $client->close();
+        }
+    }
+
+    /** Client seam so the transport can be faked in tests. */
+    protected function imapClient(MailAccount $account): ImapClient
+    {
+        return new ImapClient(
             (string) $account->imap_host,
             (int) ($account->imap_port ?: 993),
             (string) ($account->imap_encryption ?: 'ssl'),
             (string) ($account->imap_username ?: $account->email),
             (string) $account->imap_password,
         );
-
-        try {
-            $client->connect();
-            $client->selectInbox();
-            $uids = $client->searchAll();
-            $uids = array_slice($uids, -self::MAX_MESSAGES);
-
-            $items = [];
-            foreach ($uids as $uid) {
-                // Skip messages already stored for this account (in any folder).
-                if (MailMessage::where('mail_account_id', $account->id)
-                    ->where('remote_uid', (string) $uid)
-                    ->exists()) {
-                    continue;
-                }
-                $message = $client->fetchRaw((string) $uid);
-                if ($message !== null) {
-                    $items[] = ['remote_uid' => (string) $uid, 'raw' => $message];
-                }
-            }
-
-            return $items;
-        } finally {
-            $client->close();
-        }
     }
 
-    /**
-     * @return array<int, array{remote_uid: ?string, raw: string}>
-     */
-    private function fetchFromPop(MailAccount $account): array
+    /** Client seam so the transport can be faked in tests. */
+    protected function popClient(MailAccount $account): Pop3Client
     {
-        $client = new Pop3Client(
+        return new Pop3Client(
             (string) $account->pop_host,
             (int) ($account->pop_port ?: 995),
             (string) ($account->pop_encryption ?: 'ssl'),
             (string) ($account->pop_username ?: $account->email),
             (string) $account->pop_password,
         );
+    }
 
-        try {
-            $client->connect();
-            $list = $client->list();
-            $list = array_slice($list, -self::MAX_MESSAGES);
+    /**
+     * Identifiers already stored for this mailbox.
+     *
+     * @return array<string, true>
+     */
+    private function knownUids(MailAccount $account, string $column = 'uid'): array
+    {
+        $known = [];
 
-            $items = [];
-            foreach ($list as $item) {
-                // POP3 message numbers are session-scoped, so they are not
-                // stored; de-duplication relies on the RFC Message-ID.
-                $items[] = ['remote_uid' => null, 'raw' => $client->retrieve($item['index'])];
-            }
+        MailMessage::query()
+            ->where('mail_account_id', $account->id)
+            ->whereNotNull($column)
+            ->where($column, '!=', '')
+            ->select($column)
+            ->chunk(1000, function ($rows) use ($column, &$known): void {
+                foreach ($rows as $row) {
+                    $known[(string) $row->getAttribute($column)] = true;
+                }
+            });
 
-            return $items;
-        } finally {
-            $client->close();
+        return $known;
+    }
+
+    /** Message-ID from a headers-only block (POP3 TOP), normalised like the parser. */
+    private function headerMessageId(string $headers): ?string
+    {
+        if (! preg_match('/^message-id:\s*(.+)$/im', $headers, $m)) {
+            return null;
         }
+
+        $value = trim($m[1], " \t<>");
+
+        return $value === '' ? null : $value;
     }
 
     private function storeRaw(MailAccount $account, string $raw, ?string $remoteUid = null): bool
