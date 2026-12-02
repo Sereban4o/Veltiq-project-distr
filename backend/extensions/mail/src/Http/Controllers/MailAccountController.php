@@ -2,6 +2,7 @@
 
 namespace App\Extensions\Mail\Http\Controllers;
 
+use App\Extensions\Mail\Jobs\SyncMailAccount;
 use App\Extensions\Mail\Services\ImapClient;
 use App\Extensions\Mail\Services\MailAccountService;
 use App\Extensions\Mail\Services\MailSyncService;
@@ -214,12 +215,25 @@ class MailAccountController extends Controller
         }
 
         try {
-            $full = $request->boolean('full');
-            $result = $sync->sync($account, $full);
+            // A first import of a big mailbox takes minutes, far longer than the
+            // browser waits, so the "load everything" request only queues it.
+            if ($request->boolean('full')) {
+                SyncMailAccount::dispatch((int) $account->id, true);
+
+                return response()->json([
+                    'queued' => true,
+                    'stored' => 0,
+                    'removed' => 0,
+                    'synced_at' => $account->last_synced_at,
+                ], 202);
+            }
+
+            $result = $sync->sync($account);
 
             return response()->json([
                 'stored' => $result['stored'],
                 'removed' => $result['removed'],
+                'failed' => $result['failed'],
                 'synced_at' => $account->last_synced_at,
             ]);
         } catch (Throwable $e) {

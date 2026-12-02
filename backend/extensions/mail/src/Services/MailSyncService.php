@@ -7,6 +7,7 @@ use App\Models\MailAccount;
 use App\Models\MailAttachment;
 use App\Models\MailMessage;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Throwable;
@@ -34,9 +35,16 @@ class MailSyncService
     ) {
     }
 
+    /** `subject` column holds an RFC 5322 header line (998 bytes). */
+    private const SUBJECT_LIMIT = 998;
+
+    /** `from_email`, `from_name`, `message_id`, `in_reply_to`, `uid`. */
+    private const HEADER_LIMIT = 512;
+
     /**
-     * @return array{stored:int, removed:int} stored = newly imported messages,
-     *                                            removed = messages that disappeared on the server
+     * @return array{stored:int, removed:int, failed:int} stored = newly imported
+     *         messages, removed = messages that disappeared on the server,
+     *         failed = messages the server sent but that could not be stored
      */
     public function sync(MailAccount $account, bool $full = false): array
     {
@@ -47,9 +55,20 @@ class MailSyncService
             : $this->fetchFromImap($account, $limit);
 
         $stored = 0;
+        $failed = 0;
         foreach ($items['messages'] as $item) {
-            if ($this->storeRaw($account, $item['raw'], $item['remote_uid'] ?? null)) {
-                $stored++;
+            try {
+                if ($this->storeRaw($account, $item['raw'], $item['remote_uid'] ?? null)) {
+                    $stored++;
+                }
+            } catch (Throwable $e) {
+                // One malformed letter must not stop the rest of the mailbox.
+                $failed++;
+                Log::warning('Mail sync skipped a message', [
+                    'account_id' => $account->id,
+                    'remote_uid' => $item['remote_uid'] ?? null,
+                    'error' => $e->getMessage(),
+                ]);
             }
         }
 
@@ -65,7 +84,7 @@ class MailSyncService
             'last_sync_error' => null,
         ])->save();
 
-        return ['stored' => $stored, 'removed' => $removed];
+        return ['stored' => $stored, 'removed' => $removed, 'failed' => $failed];
     }
 
     /**
@@ -265,6 +284,19 @@ class MailSyncService
     }
 
     /**
+     * Keep a value inside its column: servers send headers that are longer than
+     * any sane limit, and one such letter must not break the whole sync.
+     */
+    private function clip(?string $value, int $limit): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        return mb_strlen($value) > $limit ? mb_substr($value, 0, $limit) : $value;
+    }
+
+    /**
      * Public testable seam: create one message from already-parsed data.
      * Returns null when the message is a duplicate.
      *
@@ -291,10 +323,10 @@ class MailSyncService
             'mail_account_id' => $account->id,
             'user_id' => $account->user_id,
             'folder' => MailMessage::FOLDER_INBOX,
-            'uid' => $uid,
+            'uid' => $this->clip($uid, self::HEADER_LIMIT),
             'remote_uid' => $remoteUid,
-            'message_id' => $messageId,
-            'in_reply_to' => $parsed['in_reply_to'] ?? null,
+            'message_id' => $this->clip($messageId, self::HEADER_LIMIT),
+            'in_reply_to' => $this->clip($parsed['in_reply_to'] ?? null, self::HEADER_LIMIT),
             'thread_key' => $this->threads->keyForIncoming(
                 (int) $account->user_id,
                 $parsed['in_reply_to'] ?? null,
@@ -302,11 +334,11 @@ class MailSyncService
                 $messageId,
                 $parsed['subject'] ?? null,
             ),
-            'from_email' => $parsed['from']['email'] ?? null,
-            'from_name' => $parsed['from']['name'] ?? null,
+            'from_email' => $this->clip($parsed['from']['email'] ?? null, self::HEADER_LIMIT),
+            'from_name' => $this->clip($parsed['from']['name'] ?? null, self::HEADER_LIMIT),
             'to_recipients' => $parsed['to'] ?? [],
             'cc_recipients' => $parsed['cc'] ?? [],
-            'subject' => $parsed['subject'] ?? null,
+            'subject' => $this->clip($parsed['subject'] ?? null, self::SUBJECT_LIMIT),
             'preview' => Str::limit($previewSource, 200),
             'body_text' => $text,
             'body_html' => $html,

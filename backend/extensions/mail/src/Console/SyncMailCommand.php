@@ -39,6 +39,7 @@ class SyncMailCommand extends Command
         $full = (bool) $this->option('full');
         $stored = 0;
         $removed = 0;
+        $skipped = 0;
         $failed = 0;
 
         foreach ($accounts as $account) {
@@ -46,12 +47,14 @@ class SyncMailCommand extends Command
                 $result = $sync->sync($account, $full);
                 $stored += $result['stored'];
                 $removed += $result['removed'];
+                $skipped += $result['failed'];
 
                 $this->line(sprintf(
-                    '  %s: загружено %d, удалено на сервере %d',
+                    '  %s: загружено %d, удалено на сервере %d, пропущено %d',
                     $account->email,
                     $result['stored'],
                     $result['removed'],
+                    $result['failed'],
                 ));
             } catch (Throwable $e) {
                 // One broken mailbox must not stop the others. The error stays
@@ -64,9 +67,10 @@ class SyncMailCommand extends Command
         }
 
         $this->info(sprintf(
-            'Синхронизация завершена: писем %d, удалено %d, ошибок %d',
+            'Синхронизация завершена: писем %d, удалено %d, пропущено %d, ошибок %d',
             $stored,
             $removed,
+            $skipped,
             $failed,
         ));
 
