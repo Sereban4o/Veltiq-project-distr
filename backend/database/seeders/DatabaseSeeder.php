@@ -13,6 +13,9 @@ class DatabaseSeeder extends Seeder
             IssueStatusSeeder::class,
             PermissionSeeder::class,
             BoardSeeder::class,
+            // User documentation: the «Руководства» space with one article per
+            // product section (database/presets/guides).
+            GuidesSpaceSeeder::class,
         ]);
     }
 }
